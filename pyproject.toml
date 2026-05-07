@@ -4,11 +4,14 @@ version = "0.1.0"
 description = "End-to-end MM-Embed retrieval and reranking pipeline."
 requires-python = ">=3.10"
 dependencies = [
+  "accelerate",
   "datasets",
+  "huggingface_hub",
   "numpy",
+  "peft",
   "Pillow",
   "torch",
-  "transformers",
+  "transformers==4.42.4",
 ]
 
 [build-system]
