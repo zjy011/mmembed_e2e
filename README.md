@@ -390,6 +390,17 @@ python scripts/run_pipeline.py \
   --reranker-model gpt-4o-mini
 ```
 
+### 5. Google Colab: `LlavaNextConfig is already used by a Transformers model`
+
+Colab's default `transformers` is too new for MM-Embed's remote code. Pin the version [recommended by NVIDIA](https://huggingface.co/nvidia/MM-Embed#troubleshooting):
+
+```bash
+pip install transformers==4.42.4
+rm -rf ~/.cache/huggingface/modules/transformers_modules/MM_hyphen_Embed
+```
+
+Then restart the Python process (or restart the runtime) and run the pipeline again.
+
 ## Notes for teammates
 
 - The current code is intentionally built around a single-task debug pipeline first.

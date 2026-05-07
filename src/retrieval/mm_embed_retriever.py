@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -10,6 +13,59 @@ from PIL import Image
 from transformers import AutoModel
 
 from src.data.schema import CandidateSample, QuerySample
+
+
+def _ensure_mm_embed_pip_deps() -> None:
+    """MM-Embed pins ``transformers==4.42.4``; ``peft>=0.14`` imports symbols not present in 4.42.x.
+    Use ``peft==0.13.2``. Install via ``sys.executable -m pip`` (same interpreter as ``run_pipeline``).
+    Set ``MMEMBED_SKIP_AUTO_PIP=1`` to disable.
+    """
+    if os.environ.get("MMEMBED_SKIP_AUTO_PIP") == "1":
+        return
+
+    def _pinned_install() -> None:
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "peft==0.13.2",
+                "accelerate",
+                "transformers==4.42.4",
+            ],
+        )
+
+    def _clear_peft_modules() -> None:
+        for mod in list(sys.modules):
+            if mod == "peft" or mod.startswith("peft."):
+                del sys.modules[mod]
+
+    deps_ok = False
+    try:
+        import accelerate  # noqa: F401
+        import peft
+
+        from packaging.version import Version
+
+        deps_ok = Version(peft.__version__) < Version("0.14.0")
+    except ImportError:
+        deps_ok = False
+
+    if not deps_ok:
+        _clear_peft_modules()
+        _pinned_install()
+        _clear_peft_modules()
+
+    try:
+        import accelerate  # noqa: F401
+        import peft  # noqa: F401
+    except ImportError as e:
+        raise RuntimeError(
+            "Install MM-Embed pins: pip install peft==0.13.2 accelerate transformers==4.42.4 "
+            "(peft>=0.14 needs newer transformers than 4.42.x)."
+        ) from e
 
 
 def _default_device() -> str:
@@ -31,6 +87,7 @@ class MMEmbedConfig:
 class MMEmbedRetriever:
     def __init__(self, config: MMEmbedConfig):
         self.config = config
+        _ensure_mm_embed_pip_deps()
         self._validate_weight_files(Path(config.model_name_or_path))
         self.model = AutoModel.from_pretrained(
             config.model_name_or_path,
