@@ -1,0 +1,8 @@
+{
+  "source_dataset": "M-BEIR",
+  "task": "mscoco_task0_val",
+  "query_count": 24819,
+  "candidate_count": 5000,
+  "image_count": 5000,
+  "notes": "Full repo-local sampled task for teammate sharing and baseline/reranker comparisons."
+}

@@ -327,6 +327,37 @@ At the moment, we are **not** using the fully extracted image set for all of M-B
 
 For the current `mscoco_task0_val` experiments, we generated a file list for the required candidate images and extracted only those files from `mbeir_images.tar.gz`. This makes iterative testing much more practical than fully unpacking the entire `M-BEIR` image archive.
 
+In addition, this repository now includes a repo-local copy of the full sampled `mscoco_task0_val` task for teammate sharing and reproducible experiments:
+
+- path: `data/mscoco_task0_val_full`
+- contents:
+  - full `mbeir_mscoco_task0_val.jsonl`
+  - full `mbeir_mscoco_task0_val_cand_pool.jsonl`
+  - full `mbeir_mscoco_task0_val_qrels.txt`
+  - all corresponding `5000` MSCOCO candidate images
+- size: about `90 MB`
+
+This subset is intended for:
+
+- quick retrieval-only verification
+- quick single-agent reranking verification
+- sharing a reproducible development task with teammates
+
+Example command using the repo-local subset:
+
+```bash
+cd /path/to/mmembed_e2e
+
+python scripts/run_retrieval.py \
+  --dataset-root /path/to/mmembed_e2e/data/mscoco_task0_val_full \
+  --query-file /path/to/mmembed_e2e/data/mscoco_task0_val_full/query/val/mbeir_mscoco_task0_val.jsonl \
+  --candidate-file /path/to/mmembed_e2e/data/mscoco_task0_val_full/cand_pool/local/mbeir_mscoco_task0_val_cand_pool.jsonl \
+  --qrels-file /path/to/mmembed_e2e/data/mscoco_task0_val_full/qrels/val/mbeir_mscoco_task0_val_qrels.txt \
+  --debug-max-queries 20 \
+  --debug-max-candidates 200 \
+  --mmembed-model-path /path/to/hf_models/MM-Embed
+```
+
 ## Recommended Comparison Setup
 
 For the next stage of experiments, the recommended comparison setting is:
