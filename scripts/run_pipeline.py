@@ -8,8 +8,14 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from scripts.common import add_common_args
+from scripts.common import (
+    add_common_args,
+    add_multi_agent_args,
+    parse_csv_floats,
+    parse_csv_strings,
+)
 from src.eval.pipeline_runner import PipelineConfig, run_pipeline
+from src.rerank.agent_personas import DEFAULT_PERSONA_NAMES
 
 
 def parse_args() -> argparse.Namespace:
@@ -20,11 +26,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--reranker-api-key-env", default="OPENAI_API_KEY", help="Env var holding API key.")
     parser.add_argument("--reranker-base-url", default="https://api.openai.com/v1", help="OpenAI-compatible API URL.")
     parser.add_argument("--reranker-supports-logprobs", action="store_true", help="Use True/False token probabilities when available.")
+    add_multi_agent_args(parser)
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    personas = parse_csv_strings(args.agent_personas) or list(DEFAULT_PERSONA_NAMES)
+    weights = parse_csv_floats(args.agent_weights)
     config = PipelineConfig(
         dataset_root=Path(args.dataset_root),
         output_dir=Path(args.output_dir),
@@ -46,6 +55,12 @@ def main() -> None:
         reranker_api_key_env=args.reranker_api_key_env,
         reranker_base_url=args.reranker_base_url,
         reranker_supports_logprobs=args.reranker_supports_logprobs,
+        reranker_type=args.reranker_type,
+        agent_personas=personas,
+        aggregation=args.aggregation,
+        agent_weights=weights,
+        debate_rounds=args.debate_rounds,
+        require_qrels=not args.allow_missing_qrels,
     )
     result = run_pipeline(config)
     print(f"Output directory: {result['output_dir']}")

@@ -1,16 +1,27 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from src.data.mbeir_loader import MBEIRTaskSpec, load_single_task_bundle
 from src.data.schema import RetrievalHit
 from src.eval.metrics import evaluate_run, qrels_to_lookup
 from src.io.results import write_json, write_jsonl
-from src.rerank.single_agent_api import OpenAICompatibleClient, OpenAICompatibleConfig, SingleAgentAPIReranker
+from src.rerank.agent_personas import DEFAULT_PERSONA_NAMES, resolve_personas
+from src.rerank.base import BaseReranker
+from src.rerank.multi_agent_debate import MultiAgentDebateReranker
+from src.rerank.multi_agent_voting import MultiAgentVotingReranker
+from src.rerank.single_agent_api import (
+    OpenAICompatibleClient,
+    OpenAICompatibleConfig,
+    SingleAgentAPIReranker,
+)
 from src.retrieval.index import BruteForceIndex
 from src.retrieval.mm_embed_retriever import MMEmbedConfig, MMEmbedRetriever
+
+
+RerankerType = Literal["single", "multi_vote", "multi_debate"]
 
 
 @dataclass(slots=True)
@@ -35,6 +46,39 @@ class PipelineConfig:
     reranker_api_key_env: str = "OPENAI_API_KEY"
     reranker_base_url: str = "https://api.openai.com/v1"
     reranker_supports_logprobs: bool = False
+    reranker_type: RerankerType = "single"
+    agent_personas: list[str] = field(default_factory=lambda: list(DEFAULT_PERSONA_NAMES))
+    aggregation: str = "mean"
+    agent_weights: list[float] | None = None
+    debate_rounds: int = 2
+    require_qrels: bool = True
+
+
+def _build_reranker(config: PipelineConfig) -> BaseReranker:
+    if not config.reranker_model:
+        raise RuntimeError("Reranking is enabled but no reranker model was configured.")
+    client = OpenAICompatibleClient(
+        OpenAICompatibleConfig(
+            model=config.reranker_model,
+            api_key_env=config.reranker_api_key_env,
+            base_url=config.reranker_base_url,
+            supports_logprobs=config.reranker_supports_logprobs,
+        )
+    )
+    if config.reranker_type == "single":
+        return SingleAgentAPIReranker(client)
+    if config.reranker_type == "multi_vote":
+        personas = resolve_personas(config.agent_personas, weights=config.agent_weights)
+        return MultiAgentVotingReranker(client, personas, aggregation=config.aggregation)
+    if config.reranker_type == "multi_debate":
+        personas = resolve_personas(config.agent_personas, weights=config.agent_weights)
+        return MultiAgentDebateReranker(
+            client,
+            personas,
+            rounds=config.debate_rounds,
+            aggregation=config.aggregation,
+        )
+    raise ValueError(f"Unknown reranker_type: {config.reranker_type!r}")
 
 
 def _build_task_spec(config: PipelineConfig) -> MBEIRTaskSpec:
@@ -49,6 +93,7 @@ def _build_task_spec(config: PipelineConfig) -> MBEIRTaskSpec:
         instruction_index=config.instruction_index,
         debug_max_queries=config.debug_max_queries,
         debug_max_candidates=config.debug_max_candidates,
+        require_qrels=config.require_qrels,
     )
 
 
@@ -111,18 +156,7 @@ def run_pipeline(config: PipelineConfig) -> dict[str, Any]:
     rerank_metrics: dict[str, float] | None = None
 
     if config.enable_rerank:
-        if not config.reranker_model:
-            raise RuntimeError("Reranking is enabled but no reranker model was configured.")
-        reranker = SingleAgentAPIReranker(
-            OpenAICompatibleClient(
-                OpenAICompatibleConfig(
-                    model=config.reranker_model,
-                    api_key_env=config.reranker_api_key_env,
-                    base_url=config.reranker_base_url,
-                    supports_logprobs=config.reranker_supports_logprobs,
-                )
-            )
-        )
+        reranker = _build_reranker(config)
         rerank_hits_by_qid = {}
         for query in bundle.queries:
             hits = retrieval_hits_by_qid.get(query.qid, [])[: config.rerank_top_k]

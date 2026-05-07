@@ -36,6 +36,7 @@ def main() -> None:
         mmembed_model_path=args.mmembed_model_path,
         mmembed_batch_size=args.mmembed_batch_size,
         enable_rerank=False,
+        require_qrels=not args.allow_missing_qrels,
     )
     result = run_pipeline(config)
     print(f"Output directory: {result['output_dir']}")

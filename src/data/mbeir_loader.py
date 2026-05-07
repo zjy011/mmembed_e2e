@@ -10,6 +10,10 @@ from src.data.instructions import resolve_dataset_name, resolve_instruction
 from src.data.schema import CandidateSample, QrelRecord, QuerySample, TaskBundle, normalize_modality
 
 
+class MissingQrelsError(FileNotFoundError):
+    """Raised when qrels are required (the default) but cannot be located."""
+
+
 @dataclass(slots=True)
 class MBEIRTaskSpec:
     dataset_root: Path
@@ -22,6 +26,7 @@ class MBEIRTaskSpec:
     query_file: Path | None = None
     candidate_file: Path | None = None
     qrels_file: Path | None = None
+    require_qrels: bool = True
 
     @property
     def dataset_name(self) -> str:
@@ -97,6 +102,20 @@ def discover_task_files(spec: MBEIRTaskSpec) -> tuple[Path, Path, Path | None]:
         qrels_matches = sorted(qrels_dir.rglob(f"*{spec.task_name}*"))
         if qrels_matches:
             qrels_file = _discover_single_file(qrels_matches, "qrels", spec.task_name)
+        elif spec.require_qrels:
+            raise MissingQrelsError(
+                f"No qrels file found under {qrels_dir} matching task '{spec.task_name}'. "
+                "Without qrels every evaluation metric collapses to 0; this is almost "
+                "always a misconfiguration. Pass --qrels-file explicitly, place a "
+                f"file matching '*{spec.task_name}*' under {qrels_dir}, or set "
+                "require_qrels=False on the task spec to opt out intentionally."
+            )
+
+    if qrels_file is not None and not qrels_file.exists():
+        raise MissingQrelsError(
+            f"Qrels file does not exist: {qrels_file}. Fix the path or set "
+            "require_qrels=False on the task spec to opt out intentionally."
+        )
 
     return query_file, candidate_file, qrels_file
 
@@ -147,7 +166,7 @@ def _load_candidates(spec: MBEIRTaskSpec, candidate_file: Path, allowed_ids: set
 
 
 def _load_qrels(qrels_file: Path | None, allowed_qids: set[str] | None = None) -> list[QrelRecord]:
-    if qrels_file is None or not qrels_file.exists():
+    if qrels_file is None:
         return []
 
     qrels: list[QrelRecord] = []

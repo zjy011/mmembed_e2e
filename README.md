@@ -217,6 +217,121 @@ python scripts/run_rerank.py \
   --reranker-model gpt-4o-mini
 ```
 
+## Reranker types
+
+Both `scripts/run_pipeline.py` and `scripts/run_rerank.py` accept a
+`--reranker-type` switch with three options. The retriever stage is identical
+across all three; only the reranker differs.
+
+| `--reranker-type` | What it does | Extra flags |
+|---|---|---|
+| `single` (default) | Original paper-style single-agent reranker. One API call per (query, candidate). | none |
+| `multi_vote` | Each persona scores the pair independently; per-agent scores are aggregated. | `--agent-personas`, `--aggregation`, optional `--agent-weights` |
+| `multi_debate` | Round 1 = independent scoring; rounds 2..N = each persona sees the previous round's verdicts and may revise. | `--agent-personas`, `--aggregation`, `--debate-rounds` |
+
+Default personas come from `src/rerank/agent_personas.py`:
+
+- `literal_grounding` &mdash; verifies the literal objects/attributes/counts/relations from the query are visible in the candidate.
+- `holistic_semantic` &mdash; judges overall scene/intent alignment, tolerant to incidental detail mismatches.
+- `devils_advocate` &mdash; actively looks for reasons the candidate is wrong; only votes True if no concrete objection survives.
+
+Aggregation strategies (in `src/rerank/aggregator.py`):
+
+- `mean` &mdash; arithmetic mean of per-agent scores.
+- `weighted_mean` &mdash; weighted average; weights come from `--agent-weights` (or the persona's default weight).
+- `majority` &mdash; majority vote on True/False label, then mean score within the winning bucket.
+
+### Reranker example commands
+
+These mirror [configs/eval_mscoco_task0_val_v1.md](configs/eval_mscoco_task0_val_v1.md), which is the frozen evaluation contract for the `mscoco_task0_val` baseline study.
+
+```bash
+# A) Retriever-only baseline
+python scripts/run_pipeline.py \
+  --dataset-root data/mscoco_task0_val_full \
+  --task-name mscoco_task0 \
+  --split val \
+  --debug-max-queries 500 \
+  --mmembed-model-path /path/to/MM-Embed \
+  --disable-rerank \
+  --output-dir outputs/retrieval_only
+
+# B) Single-agent reranker
+python scripts/run_pipeline.py \
+  --dataset-root data/mscoco_task0_val_full \
+  --task-name mscoco_task0 \
+  --split val \
+  --debug-max-queries 500 \
+  --mmembed-model-path /path/to/MM-Embed \
+  --reranker-type single \
+  --reranker-model gpt-4o-mini \
+  --output-dir outputs/single_agent
+
+# C) Multi-agent voting
+python scripts/run_pipeline.py \
+  --dataset-root data/mscoco_task0_val_full \
+  --task-name mscoco_task0 \
+  --split val \
+  --debug-max-queries 500 \
+  --mmembed-model-path /path/to/MM-Embed \
+  --reranker-type multi_vote \
+  --agent-personas literal_grounding,holistic_semantic,devils_advocate \
+  --aggregation mean \
+  --reranker-model gpt-4o-mini \
+  --output-dir outputs/multi_vote
+
+# D) Multi-agent debate
+python scripts/run_pipeline.py \
+  --dataset-root data/mscoco_task0_val_full \
+  --task-name mscoco_task0 \
+  --split val \
+  --debug-max-queries 500 \
+  --mmembed-model-path /path/to/MM-Embed \
+  --reranker-type multi_debate \
+  --agent-personas literal_grounding,holistic_semantic,devils_advocate \
+  --debate-rounds 2 \
+  --aggregation mean \
+  --reranker-model gpt-4o-mini \
+  --output-dir outputs/multi_debate
+```
+
+The per-query rerank metadata in `per_query_results.jsonl` includes:
+
+- `metadata.per_agent` for `multi_vote` (each agent's label / score / reason).
+- `metadata.debate_trace` for `multi_debate` (full per-round per-agent transcript), useful for case studies.
+
+### MM-Embed instructions file
+
+The query loader uses MM-Embed's `instructions.json` for the recommended
+per-task query prefix. The loader resolves the file with a strict contract
+(no silent fallback):
+
+1. An explicit `path` argument passed to `resolve_instruction(...)` /
+   `load_instruction_catalog(...)`. If set, the file MUST exist or the loader
+   raises.
+2. Otherwise the `MMEMBED_INSTRUCTIONS` environment variable is consulted:
+   - Values `none` / `disabled` / empty string mean **explicit opt-out**: the
+     catalog is treated as empty and every query instruction resolves to
+     `None`. Use this only when you know you do not need instructions
+     (e.g. a rerank-only run on `mscoco`, whose prompt template does not
+     reference `{instruction}`).
+   - Any other value is treated as a filesystem path and MUST exist.
+3. If neither is provided, the loader raises `InstructionsConfigError`. There
+   is no hard-coded path.
+
+To get the file:
+
+```bash
+hf download nvidia/MM-Embed instructions.json --local-dir /path/to/MM-Embed
+export MMEMBED_INSTRUCTIONS=/path/to/MM-Embed/instructions.json
+```
+
+For a local rerank-only run on `mscoco_task0_val` you can opt out with:
+
+```bash
+export MMEMBED_INSTRUCTIONS=none
+```
+
 ## Output artifacts
 
 Each run writes outputs under:

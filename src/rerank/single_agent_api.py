@@ -60,6 +60,141 @@ def _extract_json_object(text: str) -> str | None:
     return None
 
 
+def build_chat_messages(
+    query: QuerySample,
+    candidate: CandidateSample,
+    *,
+    system_prompt_override: str | None = None,
+    structured: bool = True,
+    extra_user_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Build the OpenAI-compatible ``messages`` list for one (query, candidate) pair.
+
+    ``system_prompt_override`` lets multi-agent rerankers swap the system message
+    for a persona-specific one without reimplementing the image-encoding logic.
+    ``extra_user_text`` is appended after the standard user prompt and is the
+    natural place for debate to inject "Other agents said: ..." context.
+    """
+    prompt = (
+        build_structured_scoring_prompt(query, candidate)
+        if structured
+        else build_pairwise_prompt(query, candidate)
+    )
+    system_prompt = system_prompt_override if system_prompt_override else prompt.system_prompt
+
+    user_text = prompt.user_prompt
+    if extra_user_text:
+        user_text = f"{user_text}\n\n{extra_user_text}"
+
+    user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    for image_path in prompt.image_paths:
+        user_content.append({"type": "image_url", "image_url": {"url": _to_data_url(image_path)}})
+
+    return [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
+    ]
+
+
+class RerankerParseError(RuntimeError):
+    """Raised when a reranker LLM response cannot be parsed at all."""
+
+
+def _coerce_structured_payload(payload: dict[str, Any]) -> tuple[str, float, str]:
+    label = str(payload.get("label", "False")).strip()
+    score_raw = payload.get("score", 0.0)
+    try:
+        score = float(score_raw)
+    except (TypeError, ValueError):
+        score = 0.0
+    score = min(max(score, 0.0), 1.0)
+    reason = str(payload.get("reason", ""))
+    return label, score, reason
+
+
+def parse_structured_response(response: dict[str, Any]) -> tuple[str, float, str, str]:
+    """Parse an OpenAI-style chat completion expecting JSON ``{label, score, reason}``.
+
+    Returns ``(label, score, reason, parse_method)`` where ``parse_method`` is
+    one of:
+
+    - ``"json"`` -- the response was strict JSON and parsed cleanly.
+    - ``"json_extracted"`` -- a JSON object was extracted from surrounding
+      prose and parsed.
+    - ``"regex_label_and_score"`` -- both the label and the score were
+      recovered from free-form text via regex.
+    - ``"regex_label_only"`` -- only the label was recovered; the score is a
+      best-effort 0/1 derived from the label.
+
+    If neither a JSON object nor a label can be recovered, a
+    :class:`RerankerParseError` is raised. Callers MUST surface this error
+    rather than swallowing it; otherwise downstream metrics will silently
+    treat parse failures as the model voting "False" with score 0.
+    """
+    choices = response.get("choices", [])
+    if not choices:
+        raise RerankerParseError("Reranker API returned no choices.")
+    content = choices[0].get("message", {}).get("content", "")
+    text = _strip_code_fence(content)
+
+    try:
+        payload = json.loads(text)
+        label, score, reason = _coerce_structured_payload(payload)
+        return label, score, reason, "json"
+    except json.JSONDecodeError:
+        pass
+
+    json_candidate = _extract_json_object(text)
+    if json_candidate is not None:
+        try:
+            payload = json.loads(json_candidate)
+            label, score, reason = _coerce_structured_payload(payload)
+            return label, score, reason, "json_extracted"
+        except json.JSONDecodeError:
+            pass
+
+    label_match = re.search(r"\b(true|false)\b", text, flags=re.IGNORECASE)
+    score_match = re.search(r'"?score"?\s*[:=]\s*([0-9]*\.?[0-9]+)', text, flags=re.IGNORECASE)
+
+    if label_match is None:
+        raise RerankerParseError(
+            "Could not extract any True/False label from reranker response. "
+            f"Raw text (truncated): {text[:500]!r}"
+        )
+
+    label = label_match.group(1).title()
+    if score_match is not None:
+        score = min(max(float(score_match.group(1)), 0.0), 1.0)
+        return label, score, text, "regex_label_and_score"
+    score = 1.0 if label.lower() == "true" else 0.0
+    return label, score, text, "regex_label_only"
+
+
+def parse_true_probability(response: dict[str, Any]) -> float | None:
+    """Extract Pr(True) from a logprobs-enabled chat completion, when available."""
+    choices = response.get("choices", [])
+    if not choices:
+        return None
+    logprobs = choices[0].get("logprobs", {}) or {}
+    content = logprobs.get("content") or []
+    if not content:
+        return None
+    top_logprobs = content[0].get("top_logprobs") or []
+    score_map: dict[str, float] = {}
+    for entry in top_logprobs:
+        token = str(entry.get("token", "")).strip().lower()
+        score_map[token] = float(entry.get("logprob", -100.0))
+    if "true" not in score_map and "false" not in score_map:
+        return None
+    true_logprob = score_map.get("true", -100.0)
+    false_logprob = score_map.get("false", -100.0)
+    max_logprob = max(true_logprob, false_logprob)
+    true_prob = pow(2.718281828459045, true_logprob - max_logprob)
+    false_prob = pow(2.718281828459045, false_logprob - max_logprob)
+    total = true_prob + false_prob
+    return true_prob / total if total else None
+
+
 @dataclass(slots=True)
 class OpenAICompatibleConfig:
     model: str
@@ -115,12 +250,19 @@ class OpenAICompatibleClient:
         if wait_seconds > 0:
             time.sleep(wait_seconds)
 
-    def chat(self, messages: list[dict[str, Any]], *, logprobs: bool = False, response_format: dict | None = None) -> dict:
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        logprobs: bool = False,
+        response_format: dict | None = None,
+        max_tokens: int | None = None,
+    ) -> dict:
         payload: dict[str, Any] = {
             "model": self.config.model,
             "messages": messages,
             "temperature": self.config.temperature,
-            "max_tokens": self.config.max_tokens,
+            "max_tokens": max_tokens if max_tokens is not None else self.config.max_tokens,
         }
         if logprobs:
             payload["logprobs"] = True
@@ -171,87 +313,11 @@ class SingleAgentAPIReranker(BaseReranker):
     def __init__(self, client: OpenAICompatibleClient):
         self.client = client
 
-    def _build_messages(self, query: QuerySample, candidate: CandidateSample, *, structured: bool) -> list[dict[str, Any]]:
-        prompt = build_structured_scoring_prompt(query, candidate) if structured else build_pairwise_prompt(query, candidate)
-        user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt.user_prompt}]
-        for image_path in prompt.image_paths:
-            user_content.append({"type": "image_url", "image_url": {"url": _to_data_url(image_path)}})
-        return [
-            {"role": "system", "content": prompt.system_prompt},
-            {"role": "user", "content": user_content},
-        ]
-
-    @staticmethod
-    def _parse_true_probability(response: dict[str, Any]) -> float | None:
-        choices = response.get("choices", [])
-        if not choices:
-            return None
-        logprobs = choices[0].get("logprobs", {})
-        content = logprobs.get("content") or []
-        if not content:
-            return None
-        top_logprobs = content[0].get("top_logprobs") or []
-        score_map: dict[str, float] = {}
-        for entry in top_logprobs:
-            token = str(entry.get("token", "")).strip().lower()
-            score_map[token] = float(entry.get("logprob", -100.0))
-        if "true" not in score_map and "false" not in score_map:
-            return None
-        true_logprob = score_map.get("true", -100.0)
-        false_logprob = score_map.get("false", -100.0)
-        max_logprob = max(true_logprob, false_logprob)
-        true_prob = pow(2.718281828459045, true_logprob - max_logprob)
-        false_prob = pow(2.718281828459045, false_logprob - max_logprob)
-        total = true_prob + false_prob
-        return true_prob / total if total else None
-
-    @staticmethod
-    def _coerce_structured_payload(payload: dict[str, Any]) -> tuple[str, float, str]:
-        label = str(payload.get("label", "False")).strip()
-        score_raw = payload.get("score", 0.0)
-        try:
-            score = float(score_raw)
-        except (TypeError, ValueError):
-            score = 0.0
-        score = min(max(score, 0.0), 1.0)
-        reason = str(payload.get("reason", ""))
-        return label, score, reason
-
-    @classmethod
-    def _parse_structured_response(cls, response: dict[str, Any]) -> tuple[str, float, str]:
-        choices = response.get("choices", [])
-        if not choices:
-            raise RuntimeError("Reranker API returned no choices.")
-        content = choices[0].get("message", {}).get("content", "")
-        text = _strip_code_fence(content)
-
-        try:
-            payload = json.loads(text)
-            return cls._coerce_structured_payload(payload)
-        except json.JSONDecodeError:
-            pass
-
-        json_candidate = _extract_json_object(text)
-        if json_candidate is not None:
-            try:
-                payload = json.loads(json_candidate)
-                return cls._coerce_structured_payload(payload)
-            except json.JSONDecodeError:
-                pass
-
-        label_match = re.search(r"\b(true|false)\b", text, flags=re.IGNORECASE)
-        score_match = re.search(r'"?score"?\s*[:=]\s*([0-9]*\.?[0-9]+)', text, flags=re.IGNORECASE)
-        label = label_match.group(1).title() if label_match else "False"
-        if score_match:
-            score = min(max(float(score_match.group(1)), 0.0), 1.0)
-        else:
-            score = 1.0 if label.lower() == "true" else 0.0
-        return label, score, text
-
     def score_candidate(self, query: QuerySample, candidate: CandidateSample, retrieval_score: float) -> RerankResult:
         if self.client.config.supports_logprobs:
-            response = self.client.chat(self._build_messages(query, candidate, structured=False), logprobs=True)
-            true_probability = self._parse_true_probability(response)
+            messages = build_chat_messages(query, candidate, structured=False)
+            response = self.client.chat(messages, logprobs=True)
+            true_probability = parse_true_probability(response)
             if true_probability is not None:
                 return RerankResult(
                     did=candidate.did,
@@ -262,11 +328,9 @@ class SingleAgentAPIReranker(BaseReranker):
                     metadata={"mode": "logprobs"},
                 )
 
-        response = self.client.chat(
-            self._build_messages(query, candidate, structured=True),
-            response_format={"type": "json_object"},
-        )
-        label, score, reason = self._parse_structured_response(response)
+        messages = build_chat_messages(query, candidate, structured=True)
+        response = self.client.chat(messages, response_format={"type": "json_object"})
+        label, score, reason, parse_method = parse_structured_response(response)
         final_score = score if label.lower() == "true" else min(score, 0.49)
         return RerankResult(
             did=candidate.did,
@@ -274,5 +338,10 @@ class SingleAgentAPIReranker(BaseReranker):
             rerank_score=score,
             final_score=final_score,
             rank=0,
-            metadata={"mode": "json", "label": label, "reason": reason},
+            metadata={
+                "mode": "json",
+                "label": label,
+                "reason": reason,
+                "parse_method": parse_method,
+            },
         )
